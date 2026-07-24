@@ -653,7 +653,7 @@ gen gen
 
 	.MEM_RDY(~GEN_MEM_BUSY),
 	.GG_RESET(code_download && ioctl_wr && !ioctl_addr),
-	.GG_EN(status[24] & ~hardcore),
+	.GG_EN(status[24] | hardcore),
 	.GG_CODE({~gg_code[95] & gg_code[128], gg_code[127:0]}),
 	.GG_AVAILABLE(gg_available),
 	
