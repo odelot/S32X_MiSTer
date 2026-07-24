@@ -56,6 +56,12 @@ localparam [31:0] WRAM_LIMIT    = 32'h10000;              // 68K Work RAM 64KB
 localparam [31:0] S32X_LIMIT    = 32'h50000;              // end of 32X SH2 SDRAM
 localparam [12:0] MAX_ADDRS     = 13'd4096;
 
+// Realtime query mailbox (see ra_ramread.h)
+localparam [28:0] QUERY_CTRL_ADDR = DDRAM_BASE + 29'hA000;  // byte offset 0x50000 / 8
+localparam [28:0] QUERY_REQ_BASE  = DDRAM_BASE + 29'hA001;  // byte offset 0x50008 / 8
+localparam [28:0] QUERY_RESP_BASE = DDRAM_BASE + 29'hA011;  // byte offset 0x50088 / 8
+localparam [28:0] ARM_CFG_ADDR    = DDRAM_BASE + 29'd8;     // byte offset 0x40
+
 // ======================================================================
 // Clock domain crossing synchronizers for DDRAM ack
 // ======================================================================
@@ -106,6 +112,14 @@ localparam S_WRITE_RESP    = 5'd14;
 localparam S_WR_HDR0       = 5'd15;
 localparam S_WR_HDR1       = 5'd16;
 localparam S_WR_DBG        = 5'd17;
+// Realtime query states (v2)
+localparam S_RD_ARMCFG     = 5'd20;
+localparam S_PARSE_ARMCFG  = 5'd21;
+localparam S_QRY_PARSE     = 5'd22;
+localparam S_QRY_RD_REQ    = 5'd23;
+localparam S_QRY_SETUP     = 5'd24;
+localparam S_QRY_WR_RESP   = 5'd25;
+localparam S_QRY_WR_CTRL   = 5'd26;
 
 reg [4:0] state;
 reg [4:0] return_state;
@@ -133,6 +147,18 @@ reg [15:0] dbg_oob_cnt;
 reg  [7:0] dbg_dispatch_cnt;
 reg [15:0] dbg_first_sdr_word;
 
+// Realtime query registers
+reg        rtquery_armed;
+reg [10:0] qry_poll_timer;
+reg  [7:0] qry_last_seen_seq;
+reg  [7:0] qry_request_seq;
+reg  [7:0] qry_num;
+reg  [3:0] qry_idx;
+reg [31:0] qry_value;
+reg  [2:0] qry_byte_idx;
+reg  [2:0] qry_num_bytes;
+reg        qry_mode;
+
 // ======================================================================
 // Main state machine
 // ======================================================================
@@ -143,14 +169,20 @@ active        <= 1'b0;
 frame_counter <= 32'd0;
 ddram_wr_req  <= dwr_ack_s2;
 ddram_rd_req  <= drd_ack_s2;
+rtquery_armed     <= 1'b0;
+qry_poll_timer    <= 11'd0;
+qry_last_seen_seq <= 8'd0;
+qry_mode          <= 1'b0;
 end
 else begin
 case (state)
 
 S_IDLE: begin
-active <= 1'b0;
+active   <= 1'b0;
+qry_mode <= 1'b0;
 if (vblank_pending) begin
 active            <= 1'b1;
+qry_poll_timer    <= 11'd0;
 dbg_ok_cnt        <= 16'd0;
 dbg_oob_cnt       <= 16'd0;
 dbg_dispatch_cnt  <= 8'd0;
@@ -162,6 +194,19 @@ ddram_wr_be   <= 8'hFF;
 ddram_wr_req  <= ~ddram_wr_req;
 return_state  <= S_READ_HDR;
 state         <= S_DD_WR_WAIT;
+end
+else if (qry_poll_timer < 11'd1500) begin
+qry_poll_timer <= qry_poll_timer + 11'd1;
+end
+else if (rtquery_armed) begin
+qry_poll_timer <= 11'd0;
+ddram_rd_addr  <= QUERY_CTRL_ADDR;
+ddram_rd_req   <= ~ddram_rd_req;
+return_state   <= S_QRY_PARSE;
+state          <= S_DD_RD_WAIT;
+end
+else begin
+qry_poll_timer <= 11'd0;
 end
 end
 
@@ -275,7 +320,23 @@ endcase
 state <= S_STORE_VAL;
 end
 
-S_STORE_VAL: begin
+S_STORE_VAL: if (qry_mode) begin
+// Realtime query: assemble little-endian value, advance to next byte.
+case (qry_byte_idx[1:0])
+2'd0: qry_value[ 7: 0] <= fetch_byte;
+2'd1: qry_value[15: 8] <= fetch_byte;
+2'd2: qry_value[23:16] <= fetch_byte;
+2'd3: qry_value[31:24] <= fetch_byte;
+endcase
+qry_byte_idx <= qry_byte_idx + 3'd1;
+if (qry_byte_idx + 3'd1 >= qry_num_bytes) begin
+state <= S_QRY_WR_RESP;
+end else begin
+cur_addr  <= cur_addr + 32'd1;
+bram_addr <= cur_addr[15:1] + {14'd0, cur_addr[0]}; // (cur_addr+1)>>1
+state     <= S_DISPATCH;
+end
+end else begin
 case (collect_cnt[2:0])
 3'd0: collect_buf[ 7: 0] <= fetch_byte;
 3'd1: collect_buf[15: 8] <= fetch_byte;
@@ -350,11 +411,80 @@ end
 // {ver(8), dispatch(8), ok_cnt(16), oob_cnt(16), first_sdr_word(16)}
 S_WR_DBG: begin
 ddram_wr_addr <= DDRAM_BASE + 29'd2;
-ddram_wr_din  <= {8'h01, dbg_dispatch_cnt, dbg_ok_cnt, dbg_oob_cnt, dbg_first_sdr_word};
+// ver=0x02: advertises the realtime-query mailbox (ra_rtquery_supported)
+ddram_wr_din  <= {8'h02, dbg_dispatch_cnt, dbg_ok_cnt, dbg_oob_cnt, dbg_first_sdr_word};
 ddram_wr_be   <= 8'hFF;
 ddram_wr_req  <= ~ddram_wr_req;
-return_state  <= S_IDLE;
+return_state  <= S_RD_ARMCFG;
 state         <= S_DD_WR_WAIT;
+end
+
+// Read ARM config byte: bit 0 arms realtime-query mailbox polling.
+S_RD_ARMCFG: begin
+ddram_rd_addr <= ARM_CFG_ADDR;
+ddram_rd_req  <= ~ddram_rd_req;
+return_state  <= S_PARSE_ARMCFG;
+state         <= S_DD_RD_WAIT;
+end
+
+S_PARSE_ARMCFG: begin
+rtquery_armed <= rd_data[0];
+state <= S_IDLE;
+end
+
+// Realtime query: reuse the S_DISPATCH fetch machinery (qry_mode reroutes
+// S_STORE_VAL). Set both address latches (bram_addr + cur_addr) in setup.
+S_QRY_PARSE: begin
+if (rd_data[7:0] != qry_last_seen_seq && rd_data[15:8] != 8'd0) begin
+qry_request_seq <= rd_data[7:0];
+qry_num         <= (rd_data[15:8] > 8'd16) ? 8'd16 : rd_data[15:8];
+qry_idx         <= 4'd0;
+state           <= S_QRY_RD_REQ;
+end else begin
+state <= S_IDLE;
+end
+end
+
+S_QRY_RD_REQ: begin
+ddram_rd_addr <= QUERY_REQ_BASE + {25'd0, qry_idx};
+ddram_rd_req  <= ~ddram_rd_req;
+return_state  <= S_QRY_SETUP;
+state         <= S_DD_RD_WAIT;
+end
+
+S_QRY_SETUP: begin
+cur_addr      <= rd_data[31:0];
+bram_addr     <= rd_data[15:1];
+qry_num_bytes <= (rd_data[34:32] == 3'd0 || rd_data[39:32] > 8'd4)
+                 ? 3'd1 : rd_data[34:32];
+qry_value     <= 32'd0;
+qry_byte_idx  <= 3'd0;
+qry_mode      <= 1'b1;
+state         <= S_DISPATCH;
+end
+
+S_QRY_WR_RESP: begin
+ddram_wr_addr <= QUERY_RESP_BASE + {25'd0, qry_idx};
+ddram_wr_din  <= {32'd0, qry_value};
+ddram_wr_be   <= 8'hFF;
+ddram_wr_req  <= ~ddram_wr_req;
+qry_idx       <= qry_idx + 4'd1;
+if (qry_idx + 4'd1 >= qry_num[3:0])
+return_state <= S_QRY_WR_CTRL;
+else
+return_state <= S_QRY_RD_REQ;
+state <= S_DD_WR_WAIT;
+end
+
+S_QRY_WR_CTRL: begin
+qry_mode          <= 1'b0;
+qry_last_seen_seq <= qry_request_seq;
+ddram_wr_addr     <= QUERY_CTRL_ADDR;
+ddram_wr_din      <= {24'd0, qry_request_seq, 16'd0, qry_num, qry_request_seq};
+ddram_wr_be       <= 8'hFF;
+ddram_wr_req      <= ~ddram_wr_req;
+return_state      <= S_IDLE;
+state             <= S_DD_WR_WAIT;
 end
 
 default: state <= S_IDLE;
