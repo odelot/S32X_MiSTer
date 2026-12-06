@@ -469,7 +469,7 @@ ddram_wr_din  <= {32'd0, qry_value};
 ddram_wr_be   <= 8'hFF;
 ddram_wr_req  <= ~ddram_wr_req;
 qry_idx       <= qry_idx + 4'd1;
-if (qry_idx + 4'd1 >= qry_num[3:0])
+if ({4'd0, qry_idx} + 8'd1 >= qry_num)
 return_state <= S_QRY_WR_CTRL;
 else
 return_state <= S_QRY_RD_REQ;
