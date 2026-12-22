@@ -55,6 +55,7 @@ localparam [28:0] VALCACHE_BASE = DDRAM_BASE + 29'h9000;  // byte offset 0x48000
 localparam [31:0] WRAM_LIMIT    = 32'h10000;              // 68K Work RAM 64KB
 localparam [31:0] S32X_LIMIT    = 32'h50000;              // end of 32X SH2 SDRAM
 localparam [12:0] MAX_ADDRS     = 13'd4096;
+localparam [15:0] CORE_VERSION  = 16'h0101;              // 1.1 — hardcore officially supported; reported in header, used for User-Agent
 
 // Realtime query mailbox (see ra_ramread.h)
 localparam [28:0] QUERY_CTRL_ADDR = DDRAM_BASE + 29'hA000;  // byte offset 0x50000 / 8
@@ -189,7 +190,7 @@ dbg_dispatch_cnt  <= 8'd0;
 dbg_first_sdr_word <= 16'd0;
 // Write header with busy=1
 ddram_wr_addr <= DDRAM_BASE;
-ddram_wr_din  <= {16'h0100, 8'h01, 8'd0, 32'h52414348};
+ddram_wr_din  <= {CORE_VERSION, 8'h01, 8'd0, 32'h52414348};
 ddram_wr_be   <= 8'hFF;
 ddram_wr_req  <= ~ddram_wr_req;
 return_state  <= S_READ_HDR;
@@ -390,7 +391,7 @@ end
 
 S_WR_HDR0: begin
 ddram_wr_addr <= DDRAM_BASE;
-ddram_wr_din  <= {16'h0100, 8'h00, 8'd0, 32'h52414348};
+ddram_wr_din  <= {CORE_VERSION, 8'h00, 8'd0, 32'h52414348};
 ddram_wr_be   <= 8'hFF;
 ddram_wr_req  <= ~ddram_wr_req;
 return_state  <= S_WR_HDR1;
